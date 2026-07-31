@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(w.get_var().unwrap(), StreamType::CONTROL.value());
         let mut rest = w.copy_to_bytes(w.remaining());
         assert_matches::assert_matches!(
-            Frame::<crate::proto::frame::PayloadLen>::decode(&mut rest),
+            Frame::<crate::proto::frame::PayloadLen>::decode(&mut rest, u64::MAX),
             Ok(Frame::Settings(_))
         );
         assert!(!rest.has_remaining());
