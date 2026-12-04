@@ -876,6 +876,16 @@ impl<S, B> RequestStream<S, B>
 where
     S: quic::RecvStream,
 {
+    /// Maps a frame stream error, telling the peer to stop sending when the
+    /// message was refused for its size: the rest of it is only cost to receive.
+    pub(crate) fn frame_stream_error(&mut self, error: FrameStreamError) -> StreamError {
+        let error = self.handle_frame_stream_error_on_request_stream(error);
+        if matches!(error, StreamError::HeaderTooBig { .. }) {
+            self.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+        }
+        error
+    }
+
     /// Receive some of the request/response body.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn poll_recv_data(
@@ -885,18 +895,7 @@ where
         if !self.stream.has_data() {
             match ready!(self.stream.poll_next(cx)) {
                 Err(frame_stream_error) => {
-                    if matches!(
-                        frame_stream_error,
-                        FrameStreamError::PayloadTooLarge {
-                            frame_type: 0x1,
-                            ..
-                        }
-                    ) {
-                        self.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-                    }
-                    return Poll::Ready(Err(
-                        self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ));
+                    return Poll::Ready(Err(self.frame_stream_error(frame_stream_error)));
                 }
                 Ok(None) => return Poll::Ready(Ok(None)),
                 Ok(Some(Frame::Headers(encoded))) => {
@@ -955,18 +954,7 @@ where
         } else {
             match ready!(self.stream.poll_next(cx)) {
                 Err(frame_stream_error) => {
-                    if matches!(
-                        frame_stream_error,
-                        FrameStreamError::PayloadTooLarge {
-                            frame_type: 0x1,
-                            ..
-                        }
-                    ) {
-                        self.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-                    }
-                    return Poll::Ready(Err(
-                        self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ));
+                    return Poll::Ready(Err(self.frame_stream_error(frame_stream_error)));
                 }
                 Ok(None) => return Poll::Ready(Ok(None)),
                 Ok(Some(Frame::Headers(encoded))) => encoded,
@@ -1012,18 +1000,7 @@ where
 
             match self.stream.poll_next(cx) {
                 Poll::Ready(Err(frame_stream_error)) => {
-                    if matches!(
-                        frame_stream_error,
-                        FrameStreamError::PayloadTooLarge {
-                            frame_type: 0x1,
-                            ..
-                        }
-                    ) {
-                        self.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-                    }
-                    return Poll::Ready(Err(
-                        self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ));
+                    return Poll::Ready(Err(self.frame_stream_error(frame_stream_error)));
                 }
                 Poll::Ready(Ok(Some(trailing_frame))) => {
                     // Received a known frame after trailers -> fail.
@@ -1050,6 +1027,7 @@ where
                 //# An HTTP/3 implementation MAY impose a limit on the maximum size of
                 //# the message header it will accept on an individual HTTP message.
                 Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
+                    self.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
                     return Poll::Ready(Err(StreamError::HeaderTooBig {
                         actual_size: cancel_size,
                         max_size: self.max_field_section_size,
