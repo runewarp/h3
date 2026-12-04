@@ -17,7 +17,7 @@ use crate::{client, server, ConnectionState};
 use crate::{
     proto::{
         coding::Encode as _,
-        frame::{Frame, Settings},
+        frame::{Frame, FrameType, Settings},
         push::PushId,
         stream::StreamType,
         varint::VarInt,
@@ -603,6 +603,57 @@ async fn control_stream_frame_unexpected() {
     };
 
     tokio::select! { _ = server_fut => (), _ = client_fut => panic!("client resolved first") };
+}
+
+#[tokio::test]
+async fn oversized_control_frame_is_refused_from_its_length() {
+    // A control frame is buffered in full before it is parsed. One declaring
+    // more than the decoder will buffer closes the connection from its header
+    // alone: the payload is never sent, so waiting for it would hang.
+    init_tracing();
+    let mut pair = Pair::default();
+    let mut server = pair.server();
+
+    const DECLARED: u64 = 2 * crate::frame::DEFAULT_MAX_BUFFERED_FRAME;
+
+    let client_fut = async {
+        let connection = pair.client_inner().await;
+        let mut control_stream = connection.open_uni().await.unwrap();
+
+        let mut buf = BytesMut::new();
+        StreamType::CONTROL.encode(&mut buf);
+        FrameType::SETTINGS.encode(&mut buf);
+        VarInt::from_u64(DECLARED).unwrap().encode(&mut buf);
+        control_stream.write_all(&buf[..]).await.unwrap();
+
+        // The control stream stays open; only the connection close ends this.
+        assert_matches!(
+            connection.closed().await,
+            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose { error_code, .. })
+            if error_code.into_inner() == Code::H3_EXCESSIVE_LOAD.value()
+        );
+        drop(control_stream);
+    };
+
+    let server_fut = async {
+        let conn = server.next().await;
+        let mut incoming = server::Connection::new(conn).await.unwrap();
+        assert_matches!(
+            incoming.accept().await.map(|_| ()).unwrap_err(),
+            ConnectionError::Local {
+                error: LocalError::Application {
+                    code: Code::H3_EXCESSIVE_LOAD,
+                    ..
+                }
+            }
+        );
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server_fut, client_fut);
+    })
+    .await
+    .expect("oversized control frame test timed out");
 }
 
 #[tokio::test]
