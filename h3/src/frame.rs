@@ -432,7 +432,7 @@ mod tests {
 
     use assert_matches::assert_matches;
     use bytes::{BufMut, Bytes, BytesMut};
-    use futures_util::future::poll_fn;
+    use futures_util::{future::poll_fn, FutureExt};
     use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
     use crate::proto::{coding::Encode, frame::FrameType, varint::VarInt};
@@ -680,34 +680,36 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn truncated_unknown_frame_is_an_unexpected_end() {
+    #[test]
+    fn truncated_unknown_frame_is_an_unexpected_end() {
         let mut recv = FakeRecv::default();
         // Unknown type 22 declares four payload bytes but sends only two.
         recv.chunk(Bytes::from_static(&[22, 4, b'a', b'b']));
         let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
 
-        assert_poll_matches!(
-            |cx| stream.poll_next(cx),
-            Err(FrameStreamError::UnexpectedEnd)
+        // Polled once: a stream left pending would fail here rather than hang.
+        assert_matches!(
+            poll_fn(|cx| stream.poll_next(cx)).now_or_never(),
+            Some(Err(FrameStreamError::UnexpectedEnd))
         );
     }
 
-    #[tokio::test]
-    async fn oversized_buffered_frame_fails_from_header_alone() {
+    #[test]
+    fn oversized_buffered_frame_fails_from_header_alone() {
         let mut recv = FakeRecv::default();
         // HEADERS declares 63 bytes and sends no payload.
         recv.chunk(Bytes::from_static(&[1, 63]));
         let mut stream: FrameStream<_, ()> =
             FrameStream::new_with_max_buffered_frame(BufRecvStream::new(recv), 62);
 
-        assert_poll_matches!(
-            |cx| stream.poll_next(cx),
-            Err(FrameStreamError::PayloadTooLarge {
+        // Polled once: a stream left pending would fail here rather than hang.
+        assert_matches!(
+            poll_fn(|cx| stream.poll_next(cx)).now_or_never(),
+            Some(Err(FrameStreamError::PayloadTooLarge {
                 frame_type: 1,
                 actual_size: 63,
                 max_size: 62
-            })
+            }))
         );
     }
 
