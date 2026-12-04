@@ -334,7 +334,7 @@ async fn header_too_big_by_default() {
                 .err()
                 .expect("should return an error"),
             StreamError::HeaderTooBig {
-                max_size: crate::config::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                max_size: 65_536,
                 ..
             }
         );
