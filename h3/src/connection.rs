@@ -876,8 +876,6 @@ impl<S, B> RequestStream<S, B>
 where
     S: quic::RecvStream,
 {
-    /// Receive some of the request/response body.
-    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     /// Maps a frame stream error, telling the peer to stop sending when the
     /// message was refused for its size: the rest of it is only cost to receive.
     pub(crate) fn frame_stream_error(&mut self, error: FrameStreamError) -> StreamError {
@@ -888,6 +886,8 @@ where
         error
     }
 
+    /// Receive some of the request/response body.
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn poll_recv_data(
         &mut self,
         cx: &mut Context<'_>,

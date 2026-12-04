@@ -396,6 +396,15 @@ async fn header_frame_too_big_to_buffer_is_refused_with_431() {
                 .into_response_parts()
                 .unwrap();
             assert_eq!(status, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+            // The rest of the refused request is not wanted either.
+            assert_eq!(
+                req_send
+                    .stopped()
+                    .await
+                    .expect("stopped")
+                    .map(|c| c.into_inner()),
+                Some(Code::H3_REQUEST_CANCELLED.value())
+            );
             drop(send);
         };
         let drive_fut = async { future::poll_fn(|cx| driver.poll_close(cx)).await };
