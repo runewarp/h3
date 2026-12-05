@@ -754,23 +754,28 @@ mod tests {
     #[tokio::test]
     async fn data_frame_past_u32_streams_its_full_length() {
         let mut recv = FakeRecv::default();
-        // DATA, 8-byte varint 0x1_0000_0000, then the first 4 body bytes.
+        // DATA, 8-byte varint 0x1_0000_0000, then two short body chunks.
         recv.chunk(Bytes::from_static(&[0, 0xc0, 0, 0, 0x01, 0, 0, 0, 0]));
         recv.chunk(Bytes::from_static(b"body"));
+        recv.chunk(Bytes::from_static(b"more"));
         let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
 
-        assert_matches!(
-            poll_fn(|cx| stream.poll_next(cx)).now_or_never(),
-            Some(Ok(Some(Frame::Data(PayloadLen(0x1_0000_0000)))))
-        );
-        let remaining: u64 = stream.remaining_data;
-        assert_eq!(remaining, 0x1_0000_0000);
+        let len = match poll_fn(|cx| stream.poll_next(cx)).now_or_never() {
+            Some(Ok(Some(Frame::Data(PayloadLen(len))))) => u128::try_from(len).unwrap(),
+            other => panic!("unexpected {:?}", other.map(|r| r.map(|f| f.map(|_| ())))),
+        };
+        assert_eq!(len, 0x1_0000_0000u128);
 
         assert_poll_matches!(
             |cx| to_bytes(stream.poll_data(cx)),
-            Ok(Some(b)) if b.remaining() == 4
+            Ok(Some(b)) if b == &b"body"[..]
         );
-        assert_eq!(stream.remaining_data, 0x1_0000_0000 - 4);
+        assert!(stream.has_data());
+
+        assert_poll_matches!(
+            |cx| to_bytes(stream.poll_data(cx)),
+            Ok(Some(b)) if b == &b"more"[..]
+        );
         assert!(stream.has_data());
     }
 

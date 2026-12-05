@@ -774,11 +774,11 @@ mod tests {
     fn data_length_past_u32_is_kept_exactly() {
         // DATA, 8-byte varint 0x1_0000_0000 (one past u32::MAX).
         let mut buf = Cursor::new(&[0, 0xc0, 0, 0, 0x01, 0, 0, 0, 0]);
-        let len: u64 = match Frame::decode(&mut buf, 1) {
-            Ok(Frame::Data(PayloadLen(len))) => len,
+        let len = match Frame::decode(&mut buf, 1) {
+            Ok(Frame::Data(PayloadLen(len))) => u128::try_from(len).unwrap(),
             other => panic!("unexpected {:?}", other.map(|_| ())),
         };
-        assert_eq!(len, 0x1_0000_0000);
+        assert_eq!(len, 0x1_0000_0000u128);
     }
 
     /// On a 32-bit target a buffered frame can declare more than `usize` can
