@@ -147,7 +147,12 @@ where
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
                     //# An HTTP/3 implementation MAY impose a limit on the maximum size of
                     //# the message header it will accept on an individual HTTP message.
-                    Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => Err(cancel_size),
+                    // Refused with a 431, like a frame too large to buffer,
+                    // so the rest of the request is not wanted either.
+                    Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
+                        self.frame_stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+                        Err(cancel_size)
+                    }
                     Ok(decoded) => Ok(decoded),
                     Err(_e) => {
                         return Err(self.handle_connection_error_on_stream(
