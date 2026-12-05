@@ -775,7 +775,7 @@ mod tests {
         // DATA, 8-byte varint 0x1_0000_0000 (one past u32::MAX).
         let mut buf = Cursor::new(&[0, 0xc0, 0, 0, 0x01, 0, 0, 0, 0]);
         let len = match Frame::decode(&mut buf, 1) {
-            Ok(Frame::Data(PayloadLen(len))) => u128::try_from(len).unwrap(),
+            Ok(Frame::Data(PayloadLen(len))) => len as u128,
             other => panic!("unexpected {:?}", other.map(|_| ())),
         };
         assert_eq!(len, 0x1_0000_0000u128);

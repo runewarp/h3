@@ -761,20 +761,20 @@ mod tests {
         let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
 
         let len = match poll_fn(|cx| stream.poll_next(cx)).now_or_never() {
-            Some(Ok(Some(Frame::Data(PayloadLen(len))))) => u128::try_from(len).unwrap(),
+            Some(Ok(Some(Frame::Data(PayloadLen(len))))) => len as u128,
             other => panic!("unexpected {:?}", other.map(|r| r.map(|f| f.map(|_| ())))),
         };
         assert_eq!(len, 0x1_0000_0000u128);
 
         assert_poll_matches!(
             |cx| to_bytes(stream.poll_data(cx)),
-            Ok(Some(b)) if b == &b"body"[..]
+            Ok(Some(b)) if b == b"body"[..]
         );
         assert!(stream.has_data());
 
         assert_poll_matches!(
             |cx| to_bytes(stream.poll_data(cx)),
-            Ok(Some(b)) if b == &b"more"[..]
+            Ok(Some(b)) if b == b"more"[..]
         );
         assert!(stream.has_data());
     }
