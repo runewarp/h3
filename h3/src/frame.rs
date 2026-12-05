@@ -24,7 +24,7 @@ pub struct FrameStream<S, B> {
     pub stream: BufRecvStream<S, B>,
     // Already read data from the stream
     decoder: FrameDecoder,
-    remaining_data: usize,
+    remaining_data: u64,
 }
 
 impl<S, B> FrameStream<S, B> {
@@ -97,7 +97,7 @@ where
                     return Poll::Ready(Ok(Some(Frame::Data(PayloadLen(len)))));
                 }
                 frame @ Some(Frame::WebTransportStream(_)) => {
-                    self.remaining_data = usize::MAX;
+                    self.remaining_data = u64::MAX;
                     return Poll::Ready(Ok(frame));
                 }
                 Some(frame) => return Poll::Ready(Ok(Some(frame))),
@@ -138,19 +138,22 @@ where
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => false,
         };
-        let data = self.stream.buf_mut().take_chunk(self.remaining_data);
+        // A chunk is at most what `usize` addresses; the rest of a longer
+        // frame arrives in later chunks.
+        let max_chunk = usize::try_from(self.remaining_data).unwrap_or(usize::MAX);
+        let data = self.stream.buf_mut().take_chunk(max_chunk);
 
         match (data, end) {
             (None, true) => Poll::Ready(Ok(None)),
             (None, false) => Poll::Pending,
             (Some(d), true)
-                if d.remaining() < self.remaining_data
+                if (d.remaining() as u64) < self.remaining_data
                     && !self.stream.buf_mut().has_remaining() =>
             {
                 Poll::Ready(Err(FrameStreamError::UnexpectedEnd))
             }
             (Some(d), _) => {
-                self.remaining_data -= d.remaining();
+                self.remaining_data -= d.remaining() as u64;
                 Poll::Ready(Ok(Some(d)))
             }
         }
@@ -743,6 +746,57 @@ mod tests {
                 actual_size: 63,
                 max_size: 62
             }))
+        );
+    }
+
+    /// A DATA frame longer than `u32::MAX` keeps its full length while its
+    /// body is streamed, so a 32-bit target neither ends it early nor wraps.
+    #[tokio::test]
+    async fn data_frame_past_u32_streams_its_full_length() {
+        let mut recv = FakeRecv::default();
+        // DATA, 8-byte varint 0x1_0000_0000, then two short body chunks.
+        recv.chunk(Bytes::from_static(&[0, 0xc0, 0, 0, 0x01, 0, 0, 0, 0]));
+        recv.chunk(Bytes::from_static(b"body"));
+        recv.chunk(Bytes::from_static(b"more"));
+        let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
+
+        let len = match poll_fn(|cx| stream.poll_next(cx)).now_or_never() {
+            Some(Ok(Some(Frame::Data(PayloadLen(len))))) => len as u128,
+            other => panic!("unexpected {:?}", other.map(|r| r.map(|f| f.map(|_| ())))),
+        };
+        assert_eq!(len, 0x1_0000_0000u128);
+
+        assert_poll_matches!(
+            |cx| to_bytes(stream.poll_data(cx)),
+            Ok(Some(b)) if b == b"body"[..]
+        );
+        assert!(stream.has_data());
+
+        assert_poll_matches!(
+            |cx| to_bytes(stream.poll_data(cx)),
+            Ok(Some(b)) if b == b"more"[..]
+        );
+        assert!(stream.has_data());
+    }
+
+    /// On a 32-bit target, a request decoder whose ceiling is past `usize`
+    /// refuses a HEADERS it could not address, from the header alone.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn buffered_frame_past_usize_fails_from_header_alone() {
+        let mut recv = FakeRecv::default();
+        // HEADERS, 8-byte varint 0x1_0000_0000, no payload.
+        recv.chunk(Bytes::from_static(&[1, 0xc0, 0, 0, 0x01, 0, 0, 0, 0]));
+        let mut stream: FrameStream<_, ()> =
+            FrameStream::new_for_request(BufRecvStream::new(recv), u64::MAX);
+
+        assert_matches!(
+            poll_fn(|cx| stream.poll_next(cx)).now_or_never(),
+            Some(Err(FrameStreamError::PayloadTooLarge {
+                frame_type: FrameType::HEADERS,
+                actual_size: 0x1_0000_0000,
+                max_size
+            })) if max_size == usize::MAX as u64
         );
     }
 
