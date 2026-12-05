@@ -92,10 +92,13 @@ pub enum Frame<B> {
 ///
 /// Decoding received frames does not handle `Data` frames payload. Instead, receiving it
 /// and passing it to the user is left under the responsibility of `RequestStream`s.
-pub struct PayloadLen(pub usize);
+///
+/// The length is kept as the `u64` it was declared as: a QUIC varint reaches
+/// 2^62 - 1, which `usize` cannot hold on a 32-bit target.
+pub struct PayloadLen(pub u64);
 
-impl From<usize> for PayloadLen {
-    fn from(len: usize) -> Self {
+impl From<u64> for PayloadLen {
+    fn from(len: u64) -> Self {
         PayloadLen(len)
     }
 }
@@ -138,7 +141,7 @@ impl Frame<PayloadLen> {
             .map_err(|_| FrameError::Incomplete(remaining + 1))?;
 
         if ty == FrameType::DATA {
-            return Ok(Frame::Data((len as usize).into()));
+            return Ok(Frame::Data(len.into()));
         }
 
         // Everything below is decided from the type and the declared length
@@ -166,24 +169,30 @@ impl Frame<PayloadLen> {
             _ => return Err(FrameError::SkipUnknown { ty: ty.0, len }),
         };
 
-        if len > max_buffered {
-            return Err(FrameError::TooLarge {
-                ty,
-                len,
-                limit: max_buffered,
-            });
+        // The ceiling is also capped at what this target can address: on a
+        // 32-bit target a declared length past `usize::MAX` cannot be held
+        // whatever `max_buffered` allows, and a cast would truncate it.
+        let len = match usize::try_from(len) {
+            Ok(len_usize) if len <= max_buffered => len_usize,
+            _ => {
+                return Err(FrameError::TooLarge {
+                    ty,
+                    len,
+                    limit: max_buffered.min(usize::MAX as u64),
+                })
+            }
+        };
+
+        if buf.remaining() < len {
+            return Err(FrameError::Incomplete(len.saturating_add(2)));
         }
 
-        if buf.remaining() < len as usize {
-            return Err(FrameError::Incomplete(2 + len as usize));
-        }
-
-        let mut payload = buf.take(len as usize);
+        let mut payload = buf.take(len);
 
         #[cfg(feature = "tracing")]
         trace!("frame ty: {:?}", ty);
 
-        let frame = parse(&mut payload, len as usize);
+        let frame = parse(&mut payload, len);
 
         if let Ok(_frame) = &frame {
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.1
@@ -757,6 +766,50 @@ mod tests {
     fn data_frames_are_not_subject_to_the_buffered_ceiling() {
         let mut buf = Cursor::new(&[0, 63]);
         assert_matches!(Frame::decode(&mut buf, 1), Ok(Frame::Data(PayloadLen(63))));
+    }
+
+    /// A DATA length is a QUIC varint, up to 2^62 - 1. It must reach the
+    /// stream intact on every target, not as whatever survives `as usize`.
+    #[test]
+    fn data_length_past_u32_is_kept_exactly() {
+        // DATA, 8-byte varint 0x1_0000_0000 (one past u32::MAX).
+        let mut buf = Cursor::new(&[0, 0xc0, 0, 0, 0x01, 0, 0, 0, 0]);
+        let len: u64 = match Frame::decode(&mut buf, 1) {
+            Ok(Frame::Data(PayloadLen(len))) => len,
+            other => panic!("unexpected {:?}", other.map(|_| ())),
+        };
+        assert_eq!(len, 0x1_0000_0000);
+    }
+
+    /// On a 32-bit target a buffered frame can declare more than `usize` can
+    /// address. Under an unbounded ceiling that is still too large to hold,
+    /// and must be refused rather than truncated by a cast.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn buffered_length_past_usize_is_too_large() {
+        // HEADERS, 8-byte varint 0x1_0000_0000, no payload.
+        let mut buf = Cursor::new(&[1, 0xc0, 0, 0, 0x01, 0, 0, 0, 0]);
+        assert_matches!(
+            Frame::decode(&mut buf, u64::MAX),
+            Err(FrameError::TooLarge {
+                ty: FrameType::HEADERS,
+                len: 0x1_0000_0000,
+                limit
+            }) if limit == usize::MAX as u64
+        );
+    }
+
+    /// A length that fits `usize` exactly still needs the two header bytes on
+    /// top; the minimum to wait for saturates instead of overflowing.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn buffered_length_at_usize_max_waits_without_overflow() {
+        // HEADERS, 8-byte varint 0xffff_ffff, no payload.
+        let mut buf = Cursor::new(&[1, 0xc0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        assert_matches!(
+            Frame::decode(&mut buf, u64::MAX),
+            Err(FrameError::Incomplete(usize::MAX))
+        );
     }
 
     #[test]
