@@ -1324,12 +1324,13 @@ async fn detached_server_honors_configured_field_section_ceiling() {
     const ELEVATED: u64 = 2 * 1024 * 1024;
     // QPACK always Huffman-codes; `~` takes 13 bits, so the encoded frame grows to ~1.1 MB.
     const VALUE: usize = 700_000;
+    let expected_value = vec![b'~'; VALUE];
     let fields = h3::proto::headers::Header::request(
         http::Method::GET,
         "https://localhost/".parse().unwrap(),
         [(
             http::HeaderName::from_static("x-big"),
-            http::HeaderValue::from_bytes(&vec![b'~'; VALUE]).unwrap(),
+            http::HeaderValue::from_bytes(&expected_value).unwrap(),
         )]
         .into_iter()
         .collect(),
@@ -1374,8 +1375,11 @@ async fn detached_server_honors_configured_field_section_ceiling() {
             let (mut send, mut recv) = cq.open_bi().await.unwrap();
             let client = async {
                 // Refusal may stop the stream before the whole frame is written.
+                // Keep the default-case send half open until stopped() observes H3_REQUEST_CANCELLED.
                 let _ = send.write_all(&wire).await;
-                let _ = send.finish();
+                if elevated {
+                    let _ = send.finish();
+                }
                 raw_response_status(&mut recv).await
             };
             let server = async {
@@ -1393,7 +1397,10 @@ async fn detached_server_honors_configured_field_section_ceiling() {
             if elevated {
                 let request = resolved.unwrap();
                 assert_eq!(request.method(), "GET");
-                assert_eq!(request.headers()["x-big"].len(), VALUE);
+                assert_eq!(
+                    request.headers()["x-big"].as_bytes(),
+                    expected_value.as_slice()
+                );
                 assert_eq!(status, http::StatusCode::OK);
             } else {
                 assert!(
