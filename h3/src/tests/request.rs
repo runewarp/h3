@@ -1563,6 +1563,29 @@ async fn request_invalid_frame_after_trailers() {
     }
 }
 
+/// A HEADERS frame after trailers is an invalid sequence whatever its size. Declaring a length
+/// over the buffered-frame ceiling must not downgrade that connection error to the per-message
+/// `HeaderTooBig` rejection an oversized initial field section or trailer section gets.
+#[tokio::test]
+async fn request_invalid_oversized_headers_after_trailers() {
+    request_sequence_unexpected(|mut buf| {
+        request_encode(
+            &mut buf,
+            Request::post("http://localhost/salut").body(()).unwrap(),
+        );
+        let mut trailers = HeaderMap::new();
+        trailers.insert("trailer", "value".parse().unwrap());
+        trailers_encode(buf, trailers);
+
+        // Refused from its declared length alone, so no payload follows.
+        FrameType::HEADERS.encode(&mut buf);
+        VarInt::from_u64(crate::frame::DEFAULT_MAX_BUFFERED_FRAME + 1)
+            .unwrap()
+            .encode(&mut buf);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn request_invalid_data_after_trailers() {
     request_sequence_unexpected(|mut buf| {
