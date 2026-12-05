@@ -24,7 +24,7 @@ use crate::{
     },
     frame::{FrameStream, FrameStreamError},
     proto::{
-        frame::{self, Frame, PayloadLen},
+        frame::{self, Frame, FrameType, PayloadLen},
         headers::Header,
         stream::StreamType,
         varint::VarInt,
@@ -996,6 +996,20 @@ where
             //# connection error of type H3_FRAME_UNEXPECTED.
 
             match self.stream.poll_next(cx) {
+                // A HEADERS frame here is out of sequence whatever its size, so
+                // refusing it over the buffer ceiling is not the per-message
+                // `HeaderTooBig` rejection `frame_stream_error` would report.
+                Poll::Ready(Err(FrameStreamError::PayloadTooLarge {
+                    frame_type: FrameType::HEADERS,
+                    ..
+                })) => {
+                    return Poll::Ready(Err(self.handle_connection_error_on_stream(
+                        InternalConnectionError::new(
+                            Code::H3_FRAME_UNEXPECTED,
+                            "unexpected HEADERS frame after trailers".to_string(),
+                        ),
+                    )));
+                }
                 Poll::Ready(Err(frame_stream_error)) => {
                     return Poll::Ready(Err(self.frame_stream_error(frame_stream_error)));
                 }
