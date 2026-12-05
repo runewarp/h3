@@ -555,6 +555,101 @@ async fn header_frame_too_big_to_buffer_is_refused_with_431() {
 }
 
 #[tokio::test]
+async fn decoded_header_too_big_is_refused_with_431_and_stop_sending() {
+    // A HEADERS frame small enough to buffer, but whose decoded section is over
+    // the limit, is refused like one too big to buffer: 431 and STOP_SENDING.
+    init_tracing();
+    let mut pair = Pair::default();
+    let mut server = pair.server();
+
+    let client_fut = async {
+        let connection = pair.client_inner().await;
+        let (mut driver, send) = client::new(h3_quinn::Connection::new(connection.clone()))
+            .await
+            .unwrap();
+        let (mut req_send, mut req_recv) = connection.open_bi().await.unwrap();
+
+        let client = async move {
+            let mut request = Request::get("http://localhost/salut").body(()).unwrap();
+            for i in 0..2500 {
+                request.headers_mut().append(
+                    http::HeaderName::from_bytes(format!("h{}", i).as_bytes()).unwrap(),
+                    http::HeaderValue::from_static("v"),
+                );
+            }
+            let mut buf = BytesMut::new();
+            request_encode(&mut buf, request);
+            assert!((buf.len() as u64) < crate::frame::DEFAULT_MAX_BUFFERED_FRAME);
+            req_send.write_all(&buf[..]).await.unwrap();
+
+            let mut response = BytesMut::new();
+            let mut chunk = [0; 1024];
+            while let Some(n) = req_recv.read(&mut chunk).await.expect("response read") {
+                response.put_slice(&chunk[..n]);
+            }
+            let block = match Frame::decode(
+                &mut std::io::Cursor::new(&response[..]),
+                crate::frame::DEFAULT_MAX_BUFFERED_FRAME,
+            ) {
+                Ok(Frame::Headers(block)) => block,
+                other => panic!("expected a HEADERS frame, got {:?}", other),
+            };
+            let fields = qpack::decode_stateless(&mut &block[..], u64::MAX)
+                .unwrap()
+                .fields;
+            let (status, _) = Header::try_from(fields)
+                .unwrap()
+                .into_response_parts()
+                .unwrap();
+            assert_eq!(status, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+            // The rest of the refused request is not wanted either.
+            assert_eq!(
+                req_send
+                    .stopped()
+                    .await
+                    .expect("stopped")
+                    .map(|c| c.into_inner()),
+                Some(Code::H3_REQUEST_CANCELLED.value())
+            );
+            drop(send);
+        };
+        let drive_fut = async { future::poll_fn(|cx| driver.poll_close(cx)).await };
+        tokio::join!(client, drive_fut);
+    };
+
+    let server_fut = async {
+        let conn = server.next().await;
+        let mut incoming_req = server::builder().build(conn).await.unwrap();
+
+        let resolver = incoming_req.accept().await.unwrap().unwrap();
+        assert_matches!(
+            resolver
+                .resolve_request()
+                .await
+                .err()
+                .expect("should return an error"),
+            StreamError::HeaderTooBig {
+                max_size: crate::config::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                ..
+            }
+        );
+
+        // connection will end without an error
+        assert_matches!(
+            incoming_req.accept().await.err().unwrap(),
+            ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose{error_code: code, ..})
+            if code == Code::H3_NO_ERROR.value()
+        );
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server_fut, client_fut);
+    })
+    .await
+    .expect("decoded oversized HEADERS test timed out");
+}
+
+#[tokio::test]
 async fn header_too_big_response_from_server() {
     init_tracing();
     let mut pair = Pair::default();
