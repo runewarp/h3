@@ -1290,3 +1290,131 @@ async fn goaway_rejects_new_requests_while_session_streams_drain() {
     .await
     .expect("session GOAWAY test timed out");
 }
+
+/// Read frames from a raw request stream until the response HEADERS, skipping others.
+async fn raw_response_status(recv: &mut quinn::RecvStream) -> http::StatusCode {
+    use bytes::Buf;
+    use h3::proto::varint::VarInt;
+    let mut wire = bytes::BytesMut::new();
+    loop {
+        let mut cur = &wire[..];
+        if let (Ok(ty), Ok(len)) = (VarInt::decode(&mut cur), VarInt::decode(&mut cur)) {
+            let header = wire.len() - cur.remaining();
+            let len = len.into_inner() as usize;
+            if cur.remaining() >= len {
+                if ty.into_inner() == 1 {
+                    let mut block = &cur[..len];
+                    let decoded = h3::qpack::decode_stateless(&mut block, u64::MAX).unwrap();
+                    let fields = h3::proto::headers::Header::try_from(decoded.fields).unwrap();
+                    return fields.into_response_parts().unwrap().0;
+                }
+                wire.advance(header + len);
+                continue;
+            }
+        }
+        let chunk = recv.read_chunk(usize::MAX, true).await.unwrap().unwrap();
+        wire.extend_from_slice(&chunk.bytes);
+    }
+}
+
+#[tokio::test]
+async fn detached_server_honors_configured_field_section_ceiling() {
+    // One HEADERS frame whose encoded payload exceeds the 1 MiB default buffered-frame
+    // ceiling, and whose decoded section is far over the 64 KiB default limit, but under 2 MiB.
+    const ELEVATED: u64 = 2 * 1024 * 1024;
+    // QPACK always Huffman-codes; `~` takes 13 bits, so the encoded frame grows to ~1.1 MB.
+    const VALUE: usize = 700_000;
+    let fields = h3::proto::headers::Header::request(
+        http::Method::GET,
+        "https://localhost/".parse().unwrap(),
+        [(
+            http::HeaderName::from_static("x-big"),
+            http::HeaderValue::from_bytes(&vec![b'~'; VALUE]).unwrap(),
+        )]
+        .into_iter()
+        .collect(),
+        http::Extensions::new(),
+    )
+    .unwrap();
+    let mut encoded = bytes::BytesMut::new();
+    let mem_size = h3::qpack::encode_stateless(&mut encoded, fields).unwrap();
+    assert!(encoded.len() as u64 > h3::frame::DEFAULT_MAX_BUFFERED_FRAME);
+    assert!(mem_size < ELEVATED);
+    let mut wire = bytes::BytesMut::new();
+    {
+        use h3::proto::coding::BufMutExt;
+        wire.write_var(1);
+        wire.write_var(encoded.len() as u64);
+    }
+    wire.extend_from_slice(&encoded);
+    let wire = wire.freeze();
+
+    timeout(Duration::from_secs(10), async {
+        for elevated in [false, true] {
+            let (_se, _ce, sq, cq) = connections().await;
+            let mut builder = h3::server::builder();
+            builder
+                .enable_webtransport(true)
+                .enable_datagram(true)
+                .enable_extended_connect(true)
+                .max_webtransport_sessions(4)
+                .webtransport_drafts([WebTransportDraft::Draft07]);
+            if elevated {
+                builder.max_field_section_size(ELEVATED);
+            }
+            let core = builder
+                .build::<_, Bytes>(h3_quinn::Connection::new(sq))
+                .await
+                .unwrap();
+            let (mut driver, _acceptor) = server::new(core, server::Limits::default());
+            let (_client_driver, _sender) = h3::client::builder()
+                .build::<_, _, Bytes>(h3_quinn::Connection::new(cq.clone()))
+                .await
+                .unwrap();
+            let (mut send, mut recv) = cq.open_bi().await.unwrap();
+            let client = async {
+                // Refusal may stop the stream before the whole frame is written.
+                let _ = send.write_all(&wire).await;
+                let _ = send.finish();
+                raw_response_status(&mut recv).await
+            };
+            let server = async {
+                let resolver = driver.accept().await.unwrap().unwrap();
+                match resolver.resolve_request().await {
+                    Ok((request, mut stream)) => {
+                        stream.send_response(Response::new(())).await.unwrap();
+                        stream.finish().await.unwrap();
+                        Ok(request)
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            let (status, resolved) = tokio::join!(client, server);
+            if elevated {
+                let request = resolved.unwrap();
+                assert_eq!(request.method(), "GET");
+                assert_eq!(request.headers()["x-big"].len(), VALUE);
+                assert_eq!(status, http::StatusCode::OK);
+            } else {
+                assert!(
+                    matches!(
+                        resolved,
+                        Err(h3::error::StreamError::HeaderTooBig {
+                            max_size: 65_536,
+                            ..
+                        })
+                    ),
+                    "unexpected resolution: {:?}",
+                    resolved.err()
+                );
+                assert_eq!(status, http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+                assert_eq!(
+                    send.stopped().await.unwrap().unwrap().into_inner(),
+                    h3::error::Code::H3_REQUEST_CANCELLED.value()
+                );
+            }
+        }
+    })
+    .await
+    .expect("detached field section ceiling test timed out");
+}
